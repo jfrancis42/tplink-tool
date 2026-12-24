@@ -480,12 +480,11 @@ class Switch:
         """GET a page (for reading state), re-authenticating if the session was reset."""
         self._ensure_session()
         r = self._session.get(self._url(path), timeout=self.timeout, **kwargs)
-        r.raise_for_status()
-        if self._is_login_page(r.text):
+        if self._is_login_page(r.text):   # old firmware sends it with HTTP 401
             self._logged_in = False
             self.login()
             r = self._session.get(self._url(path), timeout=self.timeout, **kwargs)
-            r.raise_for_status()
+        r.raise_for_status()
         return r
 
     def _cfg(self, path: str, params) -> requests.Response:
@@ -511,12 +510,11 @@ class Switch:
             # Mark the session as expired so the next call re-authenticates.
             self._logged_in = False
             return None
-        r.raise_for_status()
-        if self._is_login_page(r.text):
+        if self._is_login_page(r.text):   # old firmware sends it with HTTP 401
             self._logged_in = False
             self.login()
             r = self._session.get(self._url(path), params=params, timeout=self.timeout)
-            r.raise_for_status()
+        r.raise_for_status()
         return r
 
     def _cfg_post(self, path: str, params) -> requests.Response:
@@ -533,12 +531,11 @@ class Switch:
         except requests.exceptions.ConnectionError:
             self._logged_in = False
             return None
-        r.raise_for_status()
-        if self._is_login_page(r.text):
+        if self._is_login_page(r.text):   # old firmware sends it with HTTP 401
             self._logged_in = False
             self.login()
             r = self._session.post(self._url(path), data=params, timeout=self.timeout)
-            r.raise_for_status()
+        r.raise_for_status()
         return r
 
     def _ensure_session(self):
@@ -556,7 +553,13 @@ class Switch:
             data={'username': self.username, 'password': self.password, 'logon': 'Login'},
             timeout=self.timeout,
         )
-        r.raise_for_status()
+        _raise_for_login_status(r)
+        m = _LOGON_INFO_RE.search(r.text) if 'logonInfo' in r.text else None
+        if m and int(m.group(1)) != 0:
+            raise RuntimeError(
+                f'Login failed (logonInfo={m.group(1)}). '
+                'Check username and password.'
+            )
 
         # On success errType=0 is embedded in the page; on failure errType=1
         if 'errType' in r.text:
@@ -1834,6 +1837,21 @@ def _detect_session_type(r: requests.Response) -> str:
     return 'cookie' if 'H_P_SSID' in r.cookies else 'ip_based'
 
 
+_LOGON_INFO_RE = re.compile(r'logonInfo\s*=\s*new\s+Array\s*\(\s*(\d+)')
+
+
+def _raise_for_login_status(r: requests.Response) -> None:
+    """
+    Like raise_for_status(), but tolerate a 401 that carries logonInfo.
+
+    TL-SG108E v3 (firmware 1.0.0 Build 20171214) answers logon.cgi with
+    HTTP 401 even on success; logonInfo holds the real result.
+    """
+    if r.status_code == 401 and _LOGON_INFO_RE.search(r.text):
+        return
+    r.raise_for_status()
+
+
 def _check_login_success(r: requests.Response) -> bool:
     """
     Return True if the logon.cgi response indicates a successful login.
@@ -2065,7 +2083,7 @@ def make_switch(
             data={'username': username, 'password': password, 'logon': 'Login'},
             timeout=timeout,
         )
-        r.raise_for_status()
+        _raise_for_login_status(r)
     except requests.RequestException as exc:
         raise RuntimeError(f'Cannot reach {host}: {exc}') from exc
 
