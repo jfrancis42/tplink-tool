@@ -9,6 +9,7 @@ sys.path.insert(0, '/home/jfrancis/tplink')
 
 import time
 import pytest
+import requests
 from unittest.mock import MagicMock, patch, call
 
 from tplink_switch import (
@@ -31,6 +32,11 @@ LOGIN_OK_HTML = '<script>errType=0</script>'
 LOGIN_FAIL_HTML = '<script>errType=1</script>'
 LOGIN_LIMIT_HTML = '<script>errType=3</script>'
 # A response that looks like the login page (triggers re-auth)
+V3_LOGIN_OK_HTML = (
+    '<script>var logonInfo = new Array(\n0,\n0,0);</script>'
+    '<script>var errType=logonInfo[0];</script><form action="logon.cgi">'
+)
+V3_LOGIN_FAIL_HTML = V3_LOGIN_OK_HTML.replace('(\n0', '(\n1')
 EXPIRED_SESSION_HTML = 'Please login <form action="logon.cgi">errType</form>'
 
 SYSTEM_INFO_HTML = script(
@@ -205,6 +211,15 @@ def make_response(text='', status_code=200, content=None):
     return resp
 
 
+def http_response(text='', status_code=200):
+    """A real Response, so raise_for_status() behaves as it does on the wire."""
+    resp = requests.Response()
+    resp.status_code = status_code
+    resp._content = text.encode()
+    resp.encoding = 'utf-8'
+    return resp
+
+
 def make_cookie(name='H_P_SSID'):
     c = MagicMock()
     c.name = name
@@ -278,6 +293,52 @@ class TestLogin:
         sw_unauthed._session.cookies = []  # No cookie returned
         with pytest.raises(RuntimeError, match='session cookie'):
             sw_unauthed.login()
+
+    # TL-SG108E v3 (firmware 1.0.0 Build 20171214) serves logon.cgi and the
+    # login page with HTTP 401, even when the login succeeded, and sets no cookie.
+
+    def test_login_401_with_logon_info_ok(self, sw_unauthed):
+        s = sw_unauthed._session
+        s.cookies = []
+        s.post.return_value = http_response(V3_LOGIN_OK_HTML, 401)
+        s.get.return_value = http_response(SYSTEM_INFO_HTML)
+        sw_unauthed.login()
+        assert sw_unauthed._logged_in is True
+
+    def test_login_401_bad_credentials_raises(self, sw_unauthed):
+        sw_unauthed._session.post.return_value = http_response(V3_LOGIN_FAIL_HTML, 401)
+        with pytest.raises(RuntimeError, match='Login failed'):
+            sw_unauthed.login()
+
+    def test_login_plain_401_still_raises(self, sw_unauthed):
+        sw_unauthed._session.post.return_value = http_response('denied', 401)
+        with pytest.raises(requests.HTTPError):
+            sw_unauthed.login()
+
+    def test_expired_session_401_reauthenticates(self, sw):
+        sw._session.post.return_value = http_response(V3_LOGIN_OK_HTML, 401)
+        sw._session.get.side_effect = [
+            http_response(V3_LOGIN_OK_HTML, 401),   # session expired
+            http_response(PORT_SETTINGS_HTML),      # port count read by login()
+            http_response(SYSTEM_INFO_HTML),        # retried page
+        ]
+        assert sw.get_system_info().description == 'TL-SG108E'
+        assert sw._session.post.call_count == 1
+
+    def test_unrelated_401_page_still_raises(self, sw):
+        sw._session.get.return_value = http_response('denied', 401)
+        with pytest.raises(requests.HTTPError):
+            sw.get_system_info()
+
+    def test_make_switch_401_login(self):
+        session = MagicMock()
+        session.post.return_value = http_response(V3_LOGIN_OK_HTML, 401)
+        session.get.return_value = http_response(SYSTEM_INFO_HTML)
+        from tplink_tool import make_switch
+        with patch('tplink_tool.requests.Session', return_value=session):
+            sw = make_switch('10.1.1.1', password='test')
+        assert type(sw) is Switch
+        assert sw._logged_in is True
 
     def test_logout_calls_logout_url(self, sw):
         sw._session.get.return_value = make_response('')
